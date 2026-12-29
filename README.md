@@ -1,0 +1,131 @@
+# seckill — 优惠券秒杀系统
+
+一个纯后端的高并发秒杀练手项目，重点不是功能多，而是把「防超卖」这件事从并发竞态一步步做到 Redis + Lua 原子预扣，并用压测数据说话。
+
+- 语言 / 框架：Java 17、Spring Boot 3.3.5、MyBatis-Plus 3.5.7、Lombok
+- 存储：MySQL 8（订单与库存的最终落点）、Redis（库存与已抢用户集合）
+- 压测：Node.js 20（`load-test.mjs`，不依赖 JMeter）
+
+## 架构
+
+```
+          POST /api/seckill/{couponId}?userId=xxx
+                       │
+                       ▼
+              SeckillController
+                       │
+                       ▼
+               SeckillService
+                       │
+        ① Redis + Lua 原子预扣（seckill.lua）
+           get stock → sismember 判重 → decr → sadd
+           -1 抢光了 / -2 重复抢 / 1 预扣成功
+                       │ 返回 1 才往下走
+                       ▼
+        ② OrderService.saveOrder(@Transactional)
+           UPDATE coupon SET stock = stock - 1
+            WHERE id = ? AND stock > 0        ← 受影响行数判断是否扣成功
+           INSERT coupon_order                ← uk_user_coupon 唯一索引兜底
+                       │
+                       ▼
+        ③ 落库异常 → rollback.lua 原子回补 Redis 库存与用户集合
+```
+
+## 接口
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/seckill/{couponId}?userId=xxx` | 抢券，返回「抢到了 / 抢光了 / 一个人只能抢一张 / 下单失败，请重试」 |
+| POST | `/api/admin/warm/{couponId}` | 预热：把数据库库存写进 Redis，并清空该券的已抢用户集合 |
+
+## 快速开始
+
+1. 建库建表（MySQL）：
+
+```sql
+CREATE DATABASE IF NOT EXISTS seckill DEFAULT CHARSET utf8mb4;
+USE seckill;
+
+CREATE TABLE coupon (
+  id          BIGINT PRIMARY KEY AUTO_INCREMENT,
+  name        VARCHAR(64)    NOT NULL,
+  stock       INT            NOT NULL,
+  price       DECIMAL(10, 2) NOT NULL,
+  begin_time  DATETIME,
+  end_time    DATETIME,
+  create_time DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE coupon_order (
+  id          BIGINT PRIMARY KEY AUTO_INCREMENT,
+  user_id     BIGINT NOT NULL,
+  coupon_id   BIGINT NOT NULL,
+  status      TINYINT NOT NULL DEFAULT 0,
+  create_time DATETIME DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE KEY uk_user_coupon (user_id, coupon_id)
+);
+
+INSERT INTO coupon (id, name, stock, price) VALUES (1, '新人 100 元券', 100, 100.00);
+```
+
+2. 启动 Redis（默认 `localhost:6379`），本地测试可用 Windows 版 Redis 5。
+3. 按自己环境改 `src/main/resources/application.yml` 里的 datasource 与 redis 配置。
+4. 启动应用：`SeckillApplication`，或 `mvnw.cmd spring-boot:run`。
+5. 预热库存（以后不用再手敲 `SET`）：
+
+```bash
+curl -X POST "http://localhost:8080/api/admin/warm/1"
+```
+
+6. 单发验证：
+
+```bash
+curl -X POST "http://localhost:8080/api/seckill/1?userId=999"   # 抢到了
+curl -X POST "http://localhost:8080/api/seckill/1?userId=999"   # 一个人只能抢一张
+```
+
+## 压测
+
+重置状态（Workbench 执行 + 预热）：
+
+```sql
+TRUNCATE coupon_order;
+UPDATE coupon SET stock = 100 WHERE id = 1;
+```
+
+```bash
+curl -X POST "http://localhost:8080/api/admin/warm/1"
+```
+
+跑压测（1000 个不同用户、并发 100、抢 100 张券）：
+
+```bash
+node load-test.mjs 1000 100 1
+# 可用 BASE_URL=http://ip:8080 覆盖服务地址
+```
+
+### 实测结果
+
+| 版本 | 耗时 | 吞吐 | 抢到 / 抢光 / 异常 | 超卖 |
+| --- | --- | --- | --- | --- |
+| 仅数据库原子 UPDATE | 1089 ms | ≈ 900 QPS | 100 / 900 / 0 | 0 |
+| 加 Redis + Lua 原子预扣 | 718 ms | ≈ 1393 QPS | 100 / 900 / 0 | 0 |
+
+两次压测后均校验：`coupon_order` 100 条订单、`coupon.stock = 0`、Redis 库存为 0、按 `user_id` 分组无重复。
+
+> 环境：本机单机自测（MySQL、Redis、应用同机），数字只用于同机对比，不代表线上水平。
+
+## 关键设计
+
+- **防超卖**：不用「先 select 再 update」，而是单条 `UPDATE ... WHERE stock > 0`，靠 InnoDB 行锁 + 受影响行数判断是否扣减成功，从根上消除 check-then-act 竞态。
+- **为什么还要 Redis**：数据库虽能兜住正确性，但热点行库存的更新被行锁串行化，吞吐很快到天花板。把库存与判重挪到内存，绝大多数请求在 Redis 就被挡下，数据库只承受真正成单的那些请求。
+- **Lua 原子性**：Redis 单线程执行脚本，脚本内 `get / sismember / decr / sadd` 是一整段不可被打断的操作。`KEYS[1]` 是库存 key、`KEYS[2]` 是已抢用户集合 key、`ARGV[1]` 是 userId。（如果以后上 Redis Cluster，多个 key 需要用 hash tag 落到同一个 slot。）
+- **一人一单**：Redis Set 在 Lua 内先 `sismember` 再 `sadd`，同一用户并发也只会成功一次；数据库 `(user_id, coupon_id)` 唯一索引做最终兜底，兜住 Redis 丢数据或绕过 Redis 直接写库的情况，抛 `DuplicateKeyException` 时转成「一个人只能抢一张」。
+- **失败回补**：Redis 预扣成功但落库失败时，用 `rollback.lua` 把库存 `+1` 并 `srem` 该用户，回补本身也是原子的，不会出现「库存多一张」的中间状态。数据库扣减返回 0 行（库已抢光）同样走回补，避免少卖。
+- **预热**：`/api/admin/warm/{id}` 在活动开始前把数据库库存写入 Redis 并清理用户集合；否则 key 不存在时 Lua 会读到 0 直接返回「抢光了」。
+
+## 未做的部分
+
+- 未支付订单超时回补（`coupon_order.status` 目前恒为 0，只预留字段）
+- 限流、热点本地标记位（JVM 内存标记已售罄直接挡掉后续请求）
+- 异步落库 / 消息队列削峰
