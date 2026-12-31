@@ -85,6 +85,11 @@ public class SeckillService {
         return "预热成功，库存 " + coupon.getStock();
     }
 
+    /** 清掉本地售罄标记（对账发现 Redis 其实还有库存时用） */
+    public void clearSoldOut(Long couponId) {
+        soldOutCoupons.remove(couponId);
+    }
+
     /** 订单超时关单后的回补：Redis 库存 +1、把用户从已抢集合移除，并清掉本地售罄标记 */
     public void releaseStock(Long couponId, Long userId) {
         rollbackRedis(STOCK_KEY_PREFIX + couponId, USERS_KEY_PREFIX + couponId, userId, couponId);

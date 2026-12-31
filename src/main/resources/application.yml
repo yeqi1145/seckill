@@ -22,3 +22,7 @@ seckill:
   order:
     timeout-minutes: 5      # 下单后多少分钟没支付就关单并回补库存
     scan-delay-ms: 30000    # 定时扫描间隔（毫秒）
+  reconcile:
+    delay-ms: 60000         # 缓存对账间隔（毫秒）
+    initial-delay-ms: 60000 # 启动后延迟多久开始第一次对账
+    idle-seconds: 10        # 最近多少秒内还有下单动作就跳过本轮对账（避免覆盖在途预扣的库存）
