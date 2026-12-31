@@ -14,3 +14,8 @@ mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
     log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+
+seckill:
+  rate-limit:
+    rate: 5        # 每个用户每秒补充多少令牌
+    capacity: 10   # 桶容量，允许的瞬时突发次数

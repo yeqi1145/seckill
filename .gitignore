@@ -33,3 +33,6 @@ build/
 .vscode/
  
 .dsh-acl-report/ 
+
+# 本地运行日志
+app.log

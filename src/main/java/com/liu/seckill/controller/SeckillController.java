@@ -1,6 +1,7 @@
 package com.liu.seckill.controller;
 
 import com.liu.seckill.service.SeckillService;
+import com.liu.seckill.service.TokenBucketRateLimiter;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
 
@@ -10,10 +11,15 @@ import org.springframework.web.bind.annotation.*;
 public class SeckillController {
 
     private final SeckillService seckillService;
+    private final TokenBucketRateLimiter rateLimiter;
 
     /** 抢券：curl -X POST "http://localhost:8080/api/seckill/1?userId=999" */
     @PostMapping("/seckill/{couponId}")
     public String seckill(@PathVariable Long couponId, @RequestParam Long userId) {
+        // 接口层限流：一个用户每秒最多打这么多次，超了直接拒，不让他把 Redis 和数据库刷爆
+        if (!rateLimiter.tryAcquire("seckill:" + userId)) {
+            return "手速太快了，稍后再试";
+        }
         return seckillService.seckill(couponId, userId);
     }
 
