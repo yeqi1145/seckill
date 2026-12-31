@@ -8,28 +8,40 @@ import com.liu.seckill.mapper.CouponOrderMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.data.redis.core.Cursor;
+import org.springframework.data.redis.core.ScanOptions;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Service;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
 
 /**
  * 缓存与数据库对账兜底：以数据库为准，修正 Redis 里的库存和已抢用户集合。
- * 能兜住的场景：Redis 重启丢 key、回补漏了一次、本地售罄标记漏清、有人绕过接口直接改了库。
+ * 能兜住的场景：Redis 重启丢 key、回补漏了一次、本地售罄标记漏清、异步落库进程挂了丢了任务、
+ * 有人绕过接口直接改了库。
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class CacheReconcileService {
 
+    private static final String LOCK_KEY = "seckill:lock:reconcile";
+    private static final long LOCK_TTL_SECONDS = 120;
+    /** 数据库分页大小（按自增 id 翻页，不用 offset） */
+    private static final int PAGE_SIZE = 500;
+    /** 一次 IN 查询带多少个 userId，也决定 Redis 集合扫描攒一批的大小 */
+    private static final int IN_BATCH = 500;
+
     private final CouponMapper couponMapper;
     private final CouponOrderMapper orderMapper;
     private final StringRedisTemplate redisTemplate;
     private final SeckillService seckillService;
+    private final RedisLock redisLock;
 
     /** 多少秒内还有下单动作就算"有在途请求"，这期间不动 Redis */
     @Value("${seckill.reconcile.idle-seconds:10}")
@@ -38,9 +50,18 @@ public class CacheReconcileService {
     @Scheduled(fixedDelayString = "${seckill.reconcile.delay-ms:60000}",
             initialDelayString = "${seckill.reconcile.initial-delay-ms:60000}")
     public void scheduledReconcile() {
-        String summary = reconcileAll();
-        if (!summary.isEmpty()) {
-            log.warn("缓存对账修正：{}", summary);
+        // 多实例部署时同一轮只让一台机器对账，否则每台都会把同样的活干一遍
+        String lockToken = redisLock.tryLock(LOCK_KEY, LOCK_TTL_SECONDS);
+        if (lockToken == null) {
+            return;
+        }
+        try {
+            String summary = reconcileAll();
+            if (!summary.isEmpty()) {
+                log.warn("缓存对账修正：{}", summary);
+            }
+        } finally {
+            redisLock.unlock(LOCK_KEY, lockToken);
         }
     }
 
@@ -98,37 +119,88 @@ public class CacheReconcileService {
             return sb.toString();
         }
 
-        // 已抢用户集合：数据库中待支付 + 已支付的用户应该在里面，其余（超时取消的）不应该在里面
-        Set<String> dbUsers = new HashSet<>();
-        List<CouponOrder> orders = orderMapper.selectList(new LambdaQueryWrapper<CouponOrder>()
-                .eq(CouponOrder::getCouponId, couponId)
-                .in(CouponOrder::getStatus, OrderService.STATUS_UNPAID, OrderService.STATUS_PAID));
-        for (CouponOrder order : orders) {
-            dbUsers.add(String.valueOf(order.getUserId()));
-        }
-        Set<String> cachedUsers = redisTemplate.opsForSet().members(usersKey);
-        if (cachedUsers == null) {
-            cachedUsers = new HashSet<>();
-        }
-        int added = 0;
-        int removed = 0;
-        for (String userId : dbUsers) {
-            if (!cachedUsers.contains(userId)) {
-                redisTemplate.opsForSet().add(usersKey, userId);
-                added++;
-            }
-        }
-        for (String userId : cachedUsers) {
-            if (!dbUsers.contains(userId)) {
-                redisTemplate.opsForSet().remove(usersKey, userId);
-                removed++;
-            }
-        }
+        // 已抢用户集合：分两遍，都是分页 / 分批，不再把整张券的订单和整个 Redis 集合一次性拉进内存
+        long added = addMissingUsers(couponId, usersKey);
+        long removed = removeStaleUsers(couponId, usersKey);
         if (added > 0 || removed > 0) {
             sb.append("券").append(couponId).append(" 已抢用户集合补齐 ").append(added)
                     .append(" 人、清掉 ").append(removed).append(" 人");
         }
         return sb.toString();
+    }
+
+    /** 数据库里「待支付 + 已支付」的用户必须都在 Redis 集合里：按主键翻页查订单，整批 SADD，已存在的是 no-op，返回真正新增的人数 */
+    private long addMissingUsers(Long couponId, String usersKey) {
+        long added = 0;
+        long lastId = 0L;
+        while (true) {
+            List<CouponOrder> page = orderMapper.selectList(new LambdaQueryWrapper<CouponOrder>()
+                    .eq(CouponOrder::getCouponId, couponId)
+                    .in(CouponOrder::getStatus, OrderService.STATUS_UNPAID, OrderService.STATUS_PAID)
+                    .gt(CouponOrder::getId, lastId)
+                    .orderByAsc(CouponOrder::getId)
+                    .last("limit " + PAGE_SIZE));
+            if (page.isEmpty()) {
+                break;
+            }
+            List<String> userIds = new ArrayList<>(page.size());
+            for (CouponOrder order : page) {
+                userIds.add(String.valueOf(order.getUserId()));
+            }
+            Long n = redisTemplate.opsForSet().add(usersKey, userIds.toArray(new String[0]));
+            added += n == null ? 0 : n;
+            lastId = page.get(page.size() - 1).getId();
+            if (page.size() < PAGE_SIZE) {
+                break;
+            }
+        }
+        return added;
+    }
+
+    /** Redis 集合里多余的（超时取消的 / 库里根本没这单的）清掉：SSCAN 分批扫，攒够一批去数据库问一次 */
+    private long removeStaleUsers(Long couponId, String usersKey) {
+        long removed = 0;
+        List<String> buffer = new ArrayList<>(IN_BATCH);
+        try (Cursor<String> cursor = redisTemplate.opsForSet()
+                .scan(usersKey, ScanOptions.scanOptions().count(IN_BATCH).build())) {
+            while (cursor.hasNext()) {
+                buffer.add(cursor.next());
+                if (buffer.size() >= IN_BATCH) {
+                    removed += removeStaleBatch(couponId, usersKey, buffer);
+                    buffer.clear();
+                }
+            }
+        }
+        if (!buffer.isEmpty()) {
+            removed += removeStaleBatch(couponId, usersKey, buffer);
+        }
+        return removed;
+    }
+
+    private long removeStaleBatch(Long couponId, String usersKey, List<String> userIds) {
+        List<Long> ids = new ArrayList<>(userIds.size());
+        for (String userId : userIds) {
+            ids.add(Long.valueOf(userId));
+        }
+        Set<Long> active = new HashSet<>();
+        List<CouponOrder> orders = orderMapper.selectList(new LambdaQueryWrapper<CouponOrder>()
+                .eq(CouponOrder::getCouponId, couponId)
+                .in(CouponOrder::getStatus, OrderService.STATUS_UNPAID, OrderService.STATUS_PAID)
+                .in(CouponOrder::getUserId, ids));
+        for (CouponOrder order : orders) {
+            active.add(order.getUserId());
+        }
+        List<Object> stale = new ArrayList<>();
+        for (String userId : userIds) {
+            if (!active.contains(Long.valueOf(userId))) {
+                stale.add(userId);
+            }
+        }
+        if (stale.isEmpty()) {
+            return 0;
+        }
+        Long n = redisTemplate.opsForSet().remove(usersKey, stale.toArray());
+        return n == null ? 0 : n;
     }
 
     /** 最近 idleSeconds 秒内有没有新下单（含还没落库完成的在途窗口） */

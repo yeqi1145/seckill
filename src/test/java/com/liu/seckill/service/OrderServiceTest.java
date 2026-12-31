@@ -28,6 +28,8 @@ class OrderServiceTest {
     private CouponMapper couponMapper;
     @Mock
     private CouponOrderMapper orderMapper;
+    @Mock
+    private SeckillService seckillService;
     @InjectMocks
     private OrderService orderService;
 
@@ -78,6 +80,37 @@ class OrderServiceTest {
         Map<String, Object> result = orderService.myOrder(1L, 1001L);
         assertEquals(7L, result.get("orderId"));
         assertEquals("待支付", result.get("statusText"));
+    }
+
+    @Test
+    void cancelsUnpaidOrderAndReleasesStock() {
+        CouponOrder order = new CouponOrder();
+        order.setId(5L);
+        order.setUserId(1001L);
+        order.setCouponId(1L);
+        order.setStatus(OrderService.STATUS_UNPAID);
+        when(orderMapper.selectById(5L)).thenReturn(order);
+        when(orderMapper.update(isNull(), any())).thenReturn(1);
+        when(couponMapper.update(isNull(), any())).thenReturn(1);
+
+        assertEquals("已取消，库存已回补", orderService.cancelOrder(5L, 1001L));
+        verify(couponMapper).update(isNull(), any());
+        verify(seckillService).releaseStock(1L, 1001L);
+    }
+
+    @Test
+    void cannotCancelPaidOrForeignOrder() {
+        CouponOrder paid = new CouponOrder();
+        paid.setId(6L);
+        paid.setUserId(1001L);
+        paid.setCouponId(1L);
+        paid.setStatus(OrderService.STATUS_PAID);
+        when(orderMapper.selectById(6L)).thenReturn(paid);
+        assertEquals("订单已支付，不能取消", orderService.cancelOrder(6L, 1001L));
+
+        assertEquals("订单不存在", orderService.cancelOrder(6L, 2002L));
+        verify(orderMapper, never()).update(any(), any());
+        verify(seckillService, never()).releaseStock(any(), any());
     }
 
     @Test

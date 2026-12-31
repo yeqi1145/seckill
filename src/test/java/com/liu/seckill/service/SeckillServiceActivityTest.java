@@ -11,6 +11,8 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 
 import java.time.LocalDateTime;
 
+import com.liu.seckill.service.OrderWriteQueue;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.Mockito.when;
@@ -21,7 +23,7 @@ class SeckillServiceActivityTest {
     @Mock
     private StringRedisTemplate redisTemplate;
     @Mock
-    private OrderService orderService;
+    private OrderWriteQueue orderWriteQueue;
     @Mock
     private CouponMapper couponMapper;
     @InjectMocks

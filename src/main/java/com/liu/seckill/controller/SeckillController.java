@@ -58,6 +58,13 @@ public class SeckillController {
         return Result.ok(orderService.payOrder(orderId, userId));
     }
 
+    /** 主动取消待支付订单（也可以不取消，等它超时自动关单） */
+    @PostMapping("/order/cancel")
+    public Result<String> cancel(@RequestParam Long orderId, HttpServletRequest request) {
+        Long userId = (Long) request.getAttribute(AuthInterceptor.ATTR_USER_ID);
+        return Result.ok(orderService.cancelOrder(orderId, userId));
+    }
+
     /** 查我在某张券上的订单（抢购结果 / 待支付查询都走它），没抢过返回 404 */
     @GetMapping("/order/result")
     public Result<Map<String, Object>> myOrder(@RequestParam Long couponId, HttpServletRequest request) {

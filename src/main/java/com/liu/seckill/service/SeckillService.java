@@ -5,7 +5,6 @@ import com.liu.seckill.mapper.CouponMapper;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.io.ClassPathResource;
-import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
@@ -26,7 +25,7 @@ public class SeckillService {
     public static final String USERS_KEY_PREFIX = "seckill:users:";
 
     private final StringRedisTemplate redisTemplate;
-    private final OrderService orderService;
+    private final OrderWriteQueue orderWriteQueue;
     private final CouponMapper couponMapper;
     private final Set<Long> soldOutCoupons = ConcurrentHashMap.newKeySet();
 
@@ -79,21 +78,14 @@ public class SeckillService {
             return "一个人只能抢一张";
         }
 
-        try {
-            String result = orderService.saveOrder(couponId, userId);
-            if ("抢光了".equals(result)) {
-                // Redis 还有库存但数据库已经扣不动了，把预扣的这张还回去，避免少卖
-                rollbackRedis(stockKey, usersKey, userId, couponId);
-            }
-            return result;
-        } catch (DuplicateKeyException e) {
-            // 唯一索引 uk_user_coupon 兜底：库里已有这个人的订单，回补并转成重复抢购提示
+        // 预扣成功：写库交给后台线程（OrderWriteWorker），请求线程立刻返回，
+        // 前端拿「抢到了」之后用 GET /api/order/result 轮询订单有没有生成好
+        if (!orderWriteQueue.offer(new OrderWriteQueue.OrderTask(couponId, userId))) {
+            // 队列满了说明下游写库跟不上：把预扣的这张还回去，让用户重试
             rollbackRedis(stockKey, usersKey, userId, couponId);
-            return "一个人只能抢一张";
-        } catch (Exception e) {
-            rollbackRedis(stockKey, usersKey, userId, couponId);
-            return "下单失败，请重试";
+            return "系统繁忙，请重试";
         }
+        return "抢到了，订单生成中";
     }
 
     /**

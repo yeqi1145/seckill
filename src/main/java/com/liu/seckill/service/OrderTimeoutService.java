@@ -23,15 +23,32 @@ public class OrderTimeoutService {
 
     private static final int BATCH = 200;
 
+    private static final String LOCK_KEY = "seckill:lock:timeout";
+    private static final long LOCK_TTL_SECONDS = 60;
+
     private final CouponOrderMapper orderMapper;
     private final CouponMapper couponMapper;
     private final SeckillService seckillService;
+    private final RedisLock redisLock;
 
     @Value("${seckill.order.timeout-minutes:5}")
     private long timeoutMinutes;
 
     @Scheduled(fixedDelayString = "${seckill.order.scan-delay-ms:30000}")
     public void closeExpiredOrders() {
+        // 多实例部署时同一轮只让一台机器扫，抢不到锁的这一轮直接跳过（关单本身靠抢占式 UPDATE 也是正确的，加锁只是省掉重复扫描）
+        String lockToken = redisLock.tryLock(LOCK_KEY, LOCK_TTL_SECONDS);
+        if (lockToken == null) {
+            return;
+        }
+        try {
+            doCloseExpiredOrders();
+        } finally {
+            redisLock.unlock(LOCK_KEY, lockToken);
+        }
+    }
+
+    private void doCloseExpiredOrders() {
         LocalDateTime deadline = LocalDateTime.now().minusMinutes(timeoutMinutes);
         List<CouponOrder> expired = orderMapper.selectList(new LambdaQueryWrapper<CouponOrder>()
                 .eq(CouponOrder::getStatus, OrderService.STATUS_UNPAID)

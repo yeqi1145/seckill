@@ -7,6 +7,7 @@ import com.liu.seckill.mapper.CouponOrderMapper;
 import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -14,6 +15,7 @@ import java.time.LocalDateTime;
 import java.util.LinkedHashMap;
 import java.util.Map;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class OrderService {
@@ -27,6 +29,7 @@ public class OrderService {
 
     private final CouponMapper couponMapper;
     private final CouponOrderMapper orderMapper;
+    private final SeckillService seckillService;
 
     @Transactional(rollbackFor = Exception.class)
     public String saveOrder(Long couponId, Long userId) {
@@ -83,6 +86,43 @@ public class OrderService {
             case STATUS_CANCELED -> "已超时取消";
             default -> "未知状态";
         };
+    }
+
+    /**
+     * 用户主动取消：只有自己的待支付订单能取消，取消后数据库和 Redis 的库存都 +1。
+     * 和超时关单一样用「UPDATE ... WHERE status = 0」抢占改状态，保证同一单只回补一次。
+     */
+    @Transactional(rollbackFor = Exception.class)
+    public String cancelOrder(Long orderId, Long userId) {
+        CouponOrder order = orderMapper.selectById(orderId);
+        if (order == null || !order.getUserId().equals(userId)) {
+            return "订单不存在";
+        }
+        if (order.getStatus() == STATUS_PAID) {
+            return "订单已支付，不能取消";
+        }
+        if (order.getStatus() == STATUS_CANCELED) {
+            return "订单已取消";
+        }
+        int rows = orderMapper.update(null, new LambdaUpdateWrapper<CouponOrder>()
+                .set(CouponOrder::getStatus, STATUS_CANCELED)
+                .eq(CouponOrder::getId, orderId)
+                .eq(CouponOrder::getUserId, userId)
+                .eq(CouponOrder::getStatus, STATUS_UNPAID));
+        if (rows == 0) {
+            // 刚好和支付 / 超时关单撞上了
+            return "订单状态已变化，请刷新";
+        }
+        couponMapper.update(null, new LambdaUpdateWrapper<Coupon>()
+                .setSql("stock = stock + 1")
+                .eq(Coupon::getId, order.getCouponId()));
+        try {
+            seckillService.releaseStock(order.getCouponId(), userId);
+        } catch (Exception e) {
+            // Redis 回补失败不影响取消：数据库库存已经加回来了，Redis 那份由对账补
+            log.error("取消订单回补 Redis 失败 couponId={} userId={}", order.getCouponId(), userId, e);
+        }
+        return "已取消，库存已回补";
     }
 
     /** 模拟支付：只有待支付的订单能改成已支付，支付成功就不再参与超时关单 */
