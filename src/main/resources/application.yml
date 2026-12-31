@@ -16,6 +16,10 @@ mybatis-plus:
     log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
 
 seckill:
+  auth:
+    secret: ${SECKILL_TOKEN_SECRET:seckill-demo-secret-change-me}      # token 签名密钥，线上从环境变量注入
+    token-ttl-minutes: 120                                            # token 有效期（分钟）
+    admin-token: ${SECKILL_ADMIN_TOKEN:admin-secret-please-change}     # 管理接口的 X-Admin-Token
   rate-limit:
     rate: 5        # 每个用户每秒补充多少令牌
     capacity: 10   # 桶容量，允许的瞬时突发次数

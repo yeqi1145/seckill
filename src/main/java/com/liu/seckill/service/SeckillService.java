@@ -3,6 +3,7 @@ package com.liu.seckill.service;
 import com.liu.seckill.entity.Coupon;
 import com.liu.seckill.mapper.CouponMapper;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -13,6 +14,7 @@ import java.util.List;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
+@Slf4j
 @Service
 @RequiredArgsConstructor
 public class SeckillService {
@@ -44,7 +46,14 @@ public class SeckillService {
         String stockKey = STOCK_KEY_PREFIX + couponId;
         String usersKey = USERS_KEY_PREFIX + couponId;
 
-        Long r = redisTemplate.execute(SECKILL_SCRIPT, List.of(stockKey, usersKey), String.valueOf(userId));
+        Long r;
+        try {
+            r = redisTemplate.execute(SECKILL_SCRIPT, List.of(stockKey, usersKey), String.valueOf(userId));
+        } catch (Exception e) {
+            // Redis 挂了不能让异常直接冒到接口上，转成一句能看懂的提示
+            log.error("Redis 预扣执行失败 couponId={} userId={}", couponId, userId, e);
+            return "系统繁忙，请重试";
+        }
         if (r == null) {
             return "系统繁忙，请重试";
         }
