@@ -19,3 +19,6 @@ seckill:
   rate-limit:
     rate: 5        # 每个用户每秒补充多少令牌
     capacity: 10   # 桶容量，允许的瞬时突发次数
+  order:
+    timeout-minutes: 5      # 下单后多少分钟没支付就关单并回补库存
+    scan-delay-ms: 30000    # 定时扫描间隔（毫秒）

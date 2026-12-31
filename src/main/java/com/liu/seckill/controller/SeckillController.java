@@ -1,5 +1,6 @@
 package com.liu.seckill.controller;
 
+import com.liu.seckill.service.OrderService;
 import com.liu.seckill.service.SeckillService;
 import com.liu.seckill.service.TokenBucketRateLimiter;
 import lombok.RequiredArgsConstructor;
@@ -11,6 +12,7 @@ import org.springframework.web.bind.annotation.*;
 public class SeckillController {
 
     private final SeckillService seckillService;
+    private final OrderService orderService;
     private final TokenBucketRateLimiter rateLimiter;
 
     /** 抢券：curl -X POST "http://localhost:8080/api/seckill/1?userId=999" */
@@ -21,6 +23,12 @@ public class SeckillController {
             return "手速太快了，稍后再试";
         }
         return seckillService.seckill(couponId, userId);
+    }
+
+    /** 模拟支付，支付后订单不再被超时关单：curl -X POST "http://localhost:8080/api/order/pay?orderId=1&userId=999" */
+    @PostMapping("/order/pay")
+    public String pay(@RequestParam Long orderId, @RequestParam Long userId) {
+        return orderService.payOrder(orderId, userId);
     }
 
     /** 预热库存到 Redis：curl -X POST "http://localhost:8080/api/admin/warm/1" */
