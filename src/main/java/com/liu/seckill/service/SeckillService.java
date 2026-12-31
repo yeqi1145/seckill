@@ -10,6 +10,8 @@ import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
 import java.util.List;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Service
 @RequiredArgsConstructor
@@ -21,6 +23,7 @@ public class SeckillService {
     private final StringRedisTemplate redisTemplate;
     private final OrderService orderService;
     private final CouponMapper couponMapper;
+    private final Set<Long> soldOutCoupons = ConcurrentHashMap.newKeySet();
 
     /** 预扣：查库存 + 判重 + 扣减 + 记录用户，在 Redis 里一次性原子完成 */
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT = new DefaultRedisScript<>();
@@ -35,6 +38,9 @@ public class SeckillService {
     }
 
     public String seckill(Long couponId, Long userId) {
+        if (soldOutCoupons.contains(couponId)) {
+            return "抢光了";
+        }
         String stockKey = STOCK_KEY_PREFIX + couponId;
         String usersKey = USERS_KEY_PREFIX + couponId;
 
@@ -43,6 +49,7 @@ public class SeckillService {
             return "系统繁忙，请重试";
         }
         if (r == -1) {
+            soldOutCoupons.add(couponId);
             return "抢光了";
         }
         if (r == -2) {
@@ -53,15 +60,15 @@ public class SeckillService {
             String result = orderService.saveOrder(couponId, userId);
             if ("抢光了".equals(result)) {
                 // Redis 还有库存但数据库已经扣不动了，把预扣的这张还回去，避免少卖
-                rollbackRedis(stockKey, usersKey, userId);
+                rollbackRedis(stockKey, usersKey, userId, couponId);
             }
             return result;
         } catch (DuplicateKeyException e) {
             // 唯一索引 uk_user_coupon 兜底：库里已有这个人的订单，回补并转成重复抢购提示
-            rollbackRedis(stockKey, usersKey, userId);
+            rollbackRedis(stockKey, usersKey, userId, couponId);
             return "一个人只能抢一张";
         } catch (Exception e) {
-            rollbackRedis(stockKey, usersKey, userId);
+            rollbackRedis(stockKey, usersKey, userId, couponId);
             return "下单失败，请重试";
         }
     }
@@ -74,10 +81,13 @@ public class SeckillService {
         }
         redisTemplate.opsForValue().set(STOCK_KEY_PREFIX + couponId, String.valueOf(coupon.getStock()));
         redisTemplate.delete(USERS_KEY_PREFIX + couponId);
+        soldOutCoupons.remove(couponId);
         return "预热成功，库存 " + coupon.getStock();
     }
 
-    private void rollbackRedis(String stockKey, String usersKey, Long userId) {
+    private void rollbackRedis(String stockKey, String usersKey, Long userId, Long couponId) {
         redisTemplate.execute(ROLLBACK_SCRIPT, List.of(stockKey, usersKey), String.valueOf(userId));
+        soldOutCoupons.remove(couponId);
     }
+
 }

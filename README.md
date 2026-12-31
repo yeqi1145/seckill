@@ -110,6 +110,7 @@ node load-test.mjs 1000 100 1
 | --- | --- | --- | --- | --- |
 | 仅数据库原子 UPDATE | 1089 ms | ≈ 900 QPS | 100 / 900 / 0 | 0 |
 | 加 Redis + Lua 原子预扣 | 718 ms | ≈ 1393 QPS | 100 / 900 / 0 | 0 |
+| 加本地售罄标记（JVM 内存挡请求） | 732 ms | ≈ 1366 QPS | 100 / 900 / 0 | 0 |
 
 两次压测后均校验：`coupon_order` 100 条订单、`coupon.stock = 0`、Redis 库存为 0、按 `user_id` 分组无重复。
 
@@ -122,10 +123,11 @@ node load-test.mjs 1000 100 1
 - **Lua 原子性**：Redis 单线程执行脚本，脚本内 `get / sismember / decr / sadd` 是一整段不可被打断的操作。`KEYS[1]` 是库存 key、`KEYS[2]` 是已抢用户集合 key、`ARGV[1]` 是 userId。（如果以后上 Redis Cluster，多个 key 需要用 hash tag 落到同一个 slot。）
 - **一人一单**：Redis Set 在 Lua 内先 `sismember` 再 `sadd`，同一用户并发也只会成功一次；数据库 `(user_id, coupon_id)` 唯一索引做最终兜底，兜住 Redis 丢数据或绕过 Redis 直接写库的情况，抛 `DuplicateKeyException` 时转成「一个人只能抢一张」。
 - **失败回补**：Redis 预扣成功但落库失败时，用 `rollback.lua` 把库存 `+1` 并 `srem` 该用户，回补本身也是原子的，不会出现「库存多一张」的中间状态。数据库扣减返回 0 行（库已抢光）同样走回补，避免少卖。
+- **本地售罄标记**：券卖光后在 JVM 里记一笔 `Set<Long>`（`ConcurrentHashMap.newKeySet()`），后续请求连 Redis 都不访问，直接返回「抢光了」。说实话这一步对 QPS 几乎没提升（1000 个请求里 900 个是抢光的，省下的只是一次本地 Redis 往返），它的价值在于 Redis 被打满或网络抖动时能挡住绝大多数无效流量。它只有一个来源（Redis 返回 -1）和两个清理点（`warmUp`、回补 Redis），漏掉清理就会把有库存的券永久挡死。
 - **预热**：`/api/admin/warm/{id}` 在活动开始前把数据库库存写入 Redis 并清理用户集合；否则 key 不存在时 Lua 会读到 0 直接返回「抢光了」。
 
 ## 未做的部分
 
 - 未支付订单超时回补（`coupon_order.status` 目前恒为 0，只预留字段）
-- 限流、热点本地标记位（JVM 内存标记已售罄直接挡掉后续请求）
+- 限流（对同一用户的接口调用频率做令牌桶 / 滑动窗口限制）
 - 异步落库 / 消息队列削峰
