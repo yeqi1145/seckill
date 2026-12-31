@@ -48,6 +48,7 @@
 | POST | `/api/login?userId=xxx` | 无 | 模拟登录，返回一个带签名的 token 字符串（真实项目是账号密码换 token） |
 | POST | `/api/seckill/{couponId}` | `Authorization: Bearer <token>` | 抢券，`data` 为「抢到了 / 抢光了 / 一个人只能抢一张 / 下单失败，请重试 / 系统繁忙，请重试」 |
 | POST | `/api/order/pay?orderId=xx` | `Authorization: Bearer <token>` | 模拟支付（待支付 → 已支付），只能用本人的订单 |
+| GET | `/api/order/result?couponId=1` | `Authorization: Bearer <token>` | 查我在该券上的订单（orderId / status / statusText / createTime），没抢过返回 `code=404` |
 | POST | `/api/admin/warm/{couponId}` | `X-Admin-Token` | 预热：把数据库库存写进 Redis，并清空该券的已抢用户集合 |
 | POST | `/api/admin/reconcile` | `X-Admin-Token` | 手动触发一次缓存对账，以数据库为准修正 Redis 库存与已抢用户集合 |
 
@@ -82,7 +83,9 @@ CREATE TABLE coupon_order (
   INDEX idx_coupon_status (coupon_id, status)           -- 对账按券查订单
 );
 
-INSERT INTO coupon (id, name, stock, price) VALUES (1, '新人 100 元券', 100, 100.00);
+-- begin_time / end_time 是活动时间窗，为空表示不限制时间
+INSERT INTO coupon (id, name, stock, price, begin_time, end_time)
+VALUES (1, '新人 100 元券', 100, 100.00, NOW() - INTERVAL 1 DAY, NOW() + INTERVAL 30 DAY);
 ```
 
 2. 启动 Redis（默认 `localhost:6379`），本地测试可用 Windows 版 Redis 5。
@@ -107,7 +110,21 @@ curl -X POST -H "Authorization: Bearer $TOKEN" "http://localhost:8080/api/seckil
 curl -X POST -H "Authorization: Bearer $TOKEN" "http://localhost:8080/api/seckill/1"   # 一个人只能抢一张
 ```
 
-7. 超时关单验证（默认 5 分钟未支付关单，等不及就直接把 `create_time` 往前改）：
+7. 活动时间窗验证（时间窗有 3 秒本地缓存，改完等 4 秒再看）：
+
+```sql
+UPDATE coupon SET begin_time = NOW() + INTERVAL 1 HOUR WHERE id = 1;  -- 抢购返回「活动还没开始」
+UPDATE coupon SET begin_time = NOW() - INTERVAL 2 DAY, end_time = NOW() - INTERVAL 1 MINUTE WHERE id = 1;  -- 返回「活动已经结束」
+```
+
+8. 查订单验证：
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "http://localhost:8080/api/order/result?couponId=1"
+# {"code":0,"message":"success","data":{"orderId":1,"couponId":1,"status":0,"statusText":"待支付","createTime":"..."}}
+```
+
+9. 超时关单验证（默认 5 分钟未支付关单，等不及就直接把 `create_time` 往前改）：
 
 ```sql
 UPDATE coupon_order SET create_time = NOW() - INTERVAL 10 MINUTE WHERE status = 0;
@@ -145,8 +162,9 @@ node load-test.mjs 1000 100 1
 | 加接口限流（令牌桶，5/s，桶 10） | 991–1035 ms | ≈ 966–1009 QPS | 100 / 900 / 0 | 0 |
 | 加超时关单 + 定时对账 | 1002–1015 ms | ≈ 985–998 QPS | 100 / 900 / 0 | 0 |
 | 加登录鉴权（token 放 header） | 631 ms | ≈ 1585 QPS | 100 / 900 / 0 | 0 |
+| 加活动时间窗校验（本地缓存 3 秒）+ 关掉 SQL stdout 日志 | 679 ms | ≈ 1473 QPS | 100 / 900 / 0 | 0 |
 
-最后一行数字变好不是鉴权带来的，主要是测量条件变了（token 预取不计入耗时、请求 URL 少了 `userId` 参数、Node 复用连接），同机波动就这个量级，不要当成优化收益。
+「加登录鉴权」那行数字变好不是鉴权带来的，主要是测量条件变了（token 预取不计入耗时、请求 URL 少了 `userId` 参数、Node 复用连接）；最后一行加了时间窗校验、关了 SQL stdout 日志后又回到 1473 QPS，同一个量级——同机波动就这么大，别把任意一行的差值当成优化收益吹。
 
 限流单独验证（同一用户连发 20 次，`node rate-test.mjs 20 777777`）：放行 10 次、被限流 10 次，第 11 次起返回 `code=429`「手速太快了，稍后再试」。两次跑出来 11/9 和 10/10 的差别来自请求跨了多少毫秒（每秒补 5 个令牌），不是不稳定。
 
@@ -181,6 +199,9 @@ node load-test.mjs 1000 100 1
 - **统一返回与全局异常**：所有接口返回 `Result{code, message, data}`，业务结果文案在 `data` 里；`GlobalExceptionHandler` 把参数类异常归一成 400「参数不合法」，其他异常记 error 日志 + 返回 500「系统繁忙，请稍后再试」，不把堆栈甩给调用方。Redis 预扣本身也包了 try-catch，返回「系统繁忙，请重试」。
 - **超时关单与库存回补**：`OrderService` 里 `status` 三态：0 待支付、1 已支付、2 超时取消。`OrderTimeoutService` 每 30 秒（`seckill.order.scan-delay-ms`）扫一遍 `status = 0 且 create_time < now - timeout-minutes` 的订单，用「`UPDATE ... WHERE id = ? AND status = 0` 抢占改状态」的方式判定归属，只有改成功的这一次才回补库存，天然防重复回补，也不会把刚支付的订单关掉。回补三步：数据库 `stock + 1` → 复用 `rollback.lua` 把 Redis 库存 `+1` 并 `srem` 用户 → 清掉本地售罄标记。Redis 回补失败只记 error 日志，不影响关单——数据库库存已经加回来了，Redis 那份由对账补。
 - **缓存与数据库对账兜底**：`CacheReconcileService` 每 60 秒拿数据库当唯一真相逐张券核对 Redis：库存 key 缺失 → 按数据库重建；库存不一致 → 以数据库为准写回并清售罄标记；已抢用户集合 → 把「待支付 + 已支付」的用户补上、「已取消 / 库里没有」的去掉。关键一步是**在途保护**：Redis 扣了库存但订单还没落库时，Redis 库存天然小于数据库库存，照数据库改会把在途那几张加回去导致超卖，所以最近 `idle-seconds`（默认 10 秒）内还有下单动作就整张券跳过本轮，只记日志。
+- **活动时间窗**：`coupon.begin_time / end_time` 为空表示不限时间，否则抢购第一步就判断「没开始 / 已结束」。校验卡在热路径最前面，但绝不能每个请求都查一次库，所以时间窗在 JVM 里缓存 3 秒（`WINDOW_CACHE_MS`），开始/结束 3 秒内生效；`warmUp` 时顺手清掉该券的缓存，改过时间马上生效。代价是多进程部署时各台最多差 3 秒，对秒级活动完全够用。
+- **订单查询**：`GET /api/order/result?couponId=1` 按「当前 token 的 userId + couponId」查一行，把 status 转成中文文案；这是以后改成异步落库时前端轮询「抢到没有、该不该去支付」的入口，现在就先补上，接口和流程不用再改。
+- **SQL 日志**：`log-impl: StdOutImpl` 打每条 SQL 特别适合调试演示，但在压测时会刷屏还带开销，所以默认注释掉，要看时再打开。
 - **索引**：`(status, create_time)` 给超时关单扫表用，`(coupon_id, status)` 给对账按券查订单用；不快照全表那种事，靠 `EXPLAIN` 说话。
 - **预热**：`/api/admin/warm/{id}` 在活动开始前把数据库库存写入 Redis 并清理用户集合；否则 key 不存在时 Lua 会读到 0 直接返回「抢光了」。
 
@@ -191,10 +212,11 @@ mvnw.cmd -o test
 ```
 
 - `TokenServiceTest`：签发/校验、篡改 payload、换密钥、过期、乱七八糟的串
-- `OrderServiceTest`（Mockito 打桩 mapper）：新单插入、复活已取消订单不 insert、库已抢光、支付成功、已取消/别人的/不存在的订单不能支付
+- `OrderServiceTest`（Mockito 打桩 mapper）：新单插入、复活已取消订单不 insert、库已抢光、支付成功、已取消/别人的/不存在的订单不能支付、查订单（没抢过返回 null、status 转中文）
+- `SeckillServiceActivityTest`：没开始 / 已结束 / 在窗口内 / 时间为空不限时 / 券不存在
 - `SeckillApplicationTests`：默认的上下文启动测试，会真的连本机 MySQL 和 Redis，没起服务时这条会挂
 
-共 11 个用例，全绿。
+共 18 个用例，全绿。
 
 ## 未做部分
 
@@ -202,5 +224,6 @@ mvnw.cmd -o test
 - 对账是全量比对（每张券全查一遍订单和集合），库存和订单量大了要改成分页 / 只比对差异，且应放在低峰或有流量判断时跑
 - 定时任务多实例会各扫一遍：超时关单靠抢占式 UPDATE 保证正确，但对账会重复跑，正经做法是 Redis 分布式锁或延时队列
 - 登录只是模拟：没有密码、没有 token 刷新与主动失效（token 是自包含的，签出去就等它过期）
+- 用户主动取消订单的接口没做（`SeckillService.releaseStock` 已经能回补库存，接个接口就行）；取消过的订单目前可以无限次重抢，没加次数限制
 - 单测没覆盖 Lua 脚本和并发路径（那两个只有 mjs 脚本手工压）；没有接 Micrometer / Prometheus 做监控
 - Redis Set 存已抢用户，百万级会吃内存，可以换布隆过滤器；多实例部署时本地售罄标记需要广播失效（现在靠对账兜底）

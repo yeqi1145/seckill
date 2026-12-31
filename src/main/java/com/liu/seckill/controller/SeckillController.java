@@ -11,6 +11,8 @@ import jakarta.servlet.http.HttpServletRequest;
 import lombok.RequiredArgsConstructor;
 import org.springframework.web.bind.annotation.*;
 
+import java.util.Map;
+
 @RestController
 @RequestMapping("/api")
 @RequiredArgsConstructor
@@ -54,6 +56,17 @@ public class SeckillController {
     public Result<String> pay(@RequestParam Long orderId, HttpServletRequest request) {
         Long userId = (Long) request.getAttribute(AuthInterceptor.ATTR_USER_ID);
         return Result.ok(orderService.payOrder(orderId, userId));
+    }
+
+    /** 查我在某张券上的订单（抢购结果 / 待支付查询都走它），没抢过返回 404 */
+    @GetMapping("/order/result")
+    public Result<Map<String, Object>> myOrder(@RequestParam Long couponId, HttpServletRequest request) {
+        Long userId = (Long) request.getAttribute(AuthInterceptor.ATTR_USER_ID);
+        Map<String, Object> order = orderService.myOrder(couponId, userId);
+        if (order == null) {
+            return Result.fail(404, "没有抢到这张券的订单");
+        }
+        return Result.ok(order);
     }
 
     /** 预热库存到 Redis（管理接口，需要 X-Admin-Token） */

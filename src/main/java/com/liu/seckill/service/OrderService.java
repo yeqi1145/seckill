@@ -4,12 +4,15 @@ import com.liu.seckill.entity.Coupon;
 import com.liu.seckill.entity.CouponOrder;
 import com.liu.seckill.mapper.CouponMapper;
 import com.liu.seckill.mapper.CouponOrderMapper;
+import com.baomidou.mybatisplus.core.conditions.query.LambdaQueryWrapper;
 import com.baomidou.mybatisplus.core.conditions.update.LambdaUpdateWrapper;
 import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 @Service
 @RequiredArgsConstructor
@@ -51,6 +54,35 @@ public class OrderService {
             orderMapper.insert(order);
         }
         return "抢到了";
+    }
+
+    /**
+     * 查当前用户在某张券上的订单，没抢过返回 null。
+     * 以后下单改成异步落库，前端也是靠这个接口轮询「抢到没有 + 该不该去支付」。
+     */
+    public Map<String, Object> myOrder(Long couponId, Long userId) {
+        CouponOrder order = orderMapper.selectOne(new LambdaQueryWrapper<CouponOrder>()
+                .eq(CouponOrder::getUserId, userId)
+                .eq(CouponOrder::getCouponId, couponId));
+        if (order == null) {
+            return null;
+        }
+        Map<String, Object> result = new LinkedHashMap<>();
+        result.put("orderId", order.getId());
+        result.put("couponId", order.getCouponId());
+        result.put("status", order.getStatus());
+        result.put("statusText", statusText(order.getStatus()));
+        result.put("createTime", order.getCreateTime());
+        return result;
+    }
+
+    private String statusText(int status) {
+        return switch (status) {
+            case STATUS_UNPAID -> "待支付";
+            case STATUS_PAID -> "已支付";
+            case STATUS_CANCELED -> "已超时取消";
+            default -> "未知状态";
+        };
     }
 
     /** 模拟支付：只有待支付的订单能改成已支付，支付成功就不再参与超时关单 */

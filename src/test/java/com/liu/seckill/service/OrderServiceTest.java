@@ -10,7 +10,11 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.time.LocalDateTime;
+import java.util.Map;
+
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.never;
@@ -53,6 +57,27 @@ class OrderServiceTest {
 
         assertEquals("抢光了", orderService.saveOrder(1L, 1001L));
         verify(orderMapper, never()).insert(any(CouponOrder.class));
+    }
+
+    @Test
+    void myOrderReturnsNullWhenNotParticipated() {
+        when(orderMapper.selectOne(any())).thenReturn(null);
+        assertNull(orderService.myOrder(1L, 1001L));
+    }
+
+    @Test
+    void myOrderMapsStatusText() {
+        CouponOrder order = new CouponOrder();
+        order.setId(7L);
+        order.setUserId(1001L);
+        order.setCouponId(1L);
+        order.setStatus(OrderService.STATUS_UNPAID);
+        order.setCreateTime(LocalDateTime.now());
+        when(orderMapper.selectOne(any())).thenReturn(order);
+
+        Map<String, Object> result = orderService.myOrder(1L, 1001L);
+        assertEquals(7L, result.get("orderId"));
+        assertEquals("待支付", result.get("statusText"));
     }
 
     @Test

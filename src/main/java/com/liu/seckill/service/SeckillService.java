@@ -10,7 +10,10 @@ import org.springframework.data.redis.core.StringRedisTemplate;
 import org.springframework.data.redis.core.script.DefaultRedisScript;
 import org.springframework.stereotype.Service;
 
+import java.time.LocalDateTime;
+import java.time.ZoneId;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -27,6 +30,13 @@ public class SeckillService {
     private final CouponMapper couponMapper;
     private final Set<Long> soldOutCoupons = ConcurrentHashMap.newKeySet();
 
+    /** 活动时间窗本地缓存，3 秒过期：校验必须放在抢购热路径最前面，但不能每个请求都去查一次库 */
+    private static final long WINDOW_CACHE_MS = 3000;
+    private final Map<Long, CachedWindow> windowCache = new ConcurrentHashMap<>();
+
+    private record CachedWindow(long beginMs, long endMs, long loadedAt) {
+    }
+
     /** 预扣：查库存 + 判重 + 扣减 + 记录用户，在 Redis 里一次性原子完成 */
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT = new DefaultRedisScript<>();
     /** 回补：库存 +1 并移除该用户，同样用 Lua 保证原子，回补期间不会被别的请求看到中间状态 */
@@ -40,6 +50,10 @@ public class SeckillService {
     }
 
     public String seckill(Long couponId, Long userId) {
+        String activityError = checkActivity(couponId);
+        if (activityError != null) {
+            return activityError;
+        }
         if (soldOutCoupons.contains(couponId)) {
             return "抢光了";
         }
@@ -82,6 +96,38 @@ public class SeckillService {
         }
     }
 
+    /**
+     * 活动时间窗校验：没开始、已结束都不让抢；通过返回 null。
+     * 时间窗取 coupon 表的 begin_time / end_time 转成毫秒时间戳，本地缓存几秒，
+     * 既不牺牲热路径性能（不会每个请求多打一次库），开始/结束又能在一两秒内生效。
+     * 两个字段为空表示不限制时间。
+     */
+    public String checkActivity(Long couponId) {
+        long now = System.currentTimeMillis();
+        CachedWindow cached = windowCache.get(couponId);
+        if (cached == null || now - cached.loadedAt() > WINDOW_CACHE_MS) {
+            Coupon coupon = couponMapper.selectById(couponId);
+            if (coupon == null) {
+                return "券不存在";
+            }
+            long begin = coupon.getBeginTime() == null ? Long.MIN_VALUE : toMillis(coupon.getBeginTime());
+            long end = coupon.getEndTime() == null ? Long.MAX_VALUE : toMillis(coupon.getEndTime());
+            cached = new CachedWindow(begin, end, now);
+            windowCache.put(couponId, cached);
+        }
+        if (now < cached.beginMs()) {
+            return "活动还没开始";
+        }
+        if (now > cached.endMs()) {
+            return "活动已经结束";
+        }
+        return null;
+    }
+
+    private long toMillis(LocalDateTime time) {
+        return time.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli();
+    }
+
     /** 预热：活动开始前把数据库库存写进 Redis，并清掉上次活动留下的已抢用户集合 */
     public String warmUp(Long couponId) {
         Coupon coupon = couponMapper.selectById(couponId);
@@ -91,6 +137,7 @@ public class SeckillService {
         redisTemplate.opsForValue().set(STOCK_KEY_PREFIX + couponId, String.valueOf(coupon.getStock()));
         redisTemplate.delete(USERS_KEY_PREFIX + couponId);
         soldOutCoupons.remove(couponId);
+        windowCache.remove(couponId); // 预热顺手让时间窗缓存失效，改过活动时间的券马上生效
         return "预热成功，库存 " + coupon.getStock();
     }
 

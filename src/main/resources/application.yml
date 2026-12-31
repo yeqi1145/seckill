@@ -13,7 +13,9 @@ spring:
 mybatis-plus:
   configuration:
     map-underscore-to-camel-case: true
-    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+    # SQL 日志：调试/演示时想看到每条 SQL 再打开下面这行，压测和生产一定要关
+    #    log-impl: org.apache.ibatis.logging.stdout.StdOutImpl
+
 
 seckill:
   auth:
